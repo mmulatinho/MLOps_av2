@@ -1,143 +1,165 @@
 # MLOps AV2 — Monitoramento de SLA, Latência e Data/Model Drift
 
-Este repositório reúne os entregáveis da **AV2 (Parte 2) de MLOps** aplicados ao serviço de leitura automática de medidores de energia elétrica (**Leiturista**), servido via **BentoML** pelo endpoint `/predict`.
+Entregáveis da AV2 (Parte 2) de MLOps para o serviço de leitura de medidores de energia (**Leiturista**), servido via **BentoML** no endpoint `POST /predict`.
+
+> **Estado dos resultados.** Os números abaixo vêm da execução mais recente dos scripts (benchmark com n = 100, drift com n = 100) contra o pacote `leiturista` local, em uma única máquina. Essa execução é mais lenta que a anterior e não está validada contra outros ambientes. A latência alta precisa ser investigada antes de ser usada como SLA. Os valores de drift na saída (confiança) mudaram entre execuções; veja a seção 3.2.
 
 ---
 
-## 📁 Estrutura do Repositório
+## 1. Estrutura
 
 ```text
 MLOps_av2/
-├── app/
-│   └── mlops_app.py              # Dashboard interativo em Streamlit (Entregável Extra)
+├── app/mlops_app.py              # Dashboard Streamlit (lê reports/; aba de carga ao vivo)
 ├── scripts/
-│   ├── benchmark_endpoint.py     # Script CLI: 150 requisições, percentis, Boxplot e Violin Plot
-│   └── drift_monitoring.py       # Script CLI: KS (variáveis contínuas) e PSI (variável categórica)
+│   ├── _common.py                # Utilitários compartilhados (amostragem, vazamento, envio)
+│   ├── benchmark_endpoint.py     # Latência: percentis, boxplot, violin
+│   └── drift_monitoring.py       # Drift: KS (entrada e confiança) e PSI (funcao)
 ├── src/leiturista/
-│   └── service.py                # Definição do serviço BentoML e endpoint /predict
-├── reports/                      # Resultados reais gerados (JSON, PNG e HTML interativo)
-│   ├── benchmark_latencia.json
-│   ├── benchmark_latencia.png
-│   ├── benchmark_latencia.html
-│   ├── drift_resultados.json
-│   ├── drift_entrada_brilho.png
-│   ├── drift_saida_confianca.png
-│   ├── drift_saida_funcao.png
-│   └── drift_completo.html
+│   └── service.py                # Serviço BentoML (importa .inference, ausente neste repo)
+├── reports/                      # Saídas salvas (JSON, PNG, HTML)
 ├── requirements.txt
 └── README.md
 ```
 
----
-
-## 📋 Relatório Técnico — O que foi feito e Resultados
-
-### 1. Endpoint Avaliado e Benchmark de Latência (SLA)
-O serviço avaliado é o endpoint HTTP `POST /predict` definido em `src/leiturista/service.py` (BentoML), que recebe uma foto de medidor de energia elétrica e retorna:
-- `numero_medidor`: identificação da carcaça/placa;
-- `consumo`: leitura numérica do visor;
-- `confianca`: confiança probabilística da extração (`0.0` a `1.0`);
-- `funcao`: classificação operacional (`leitura_normal`, `leitura_incerta`, `sem_leitura_detectada`).
-
-Foram disparadas **150 requisições válidas** (após 5 requisições de *warm-up* descartadas para isolar o *cold-start* dos modelos ONNX/TrOCR), obtendo **0 erros**:
-
-| Estatística Não-Paramétrica | Valor Medido | Interpretação DevOps / SRE |
-|---|---|---|
-| **Mínimo** | `645.7 ms` | Melhor caso (fotos limpas e recortes rápidos) |
-| **P25** | `1.024,2 ms` | 25% das requisições respondem em ~1s |
-| **Mediana (P50)** | `1.603,8 ms` | Latência típica observada em campo |
-| **Média** | `2.418,5 ms` | Puxada para cima pela cauda longa |
-| **P75** | `3.099,5 ms` | Terceiro quartil (IQR = `2.075,3 ms`) |
-| **P90** | `4.836,1 ms` | Limiar de alerta preventivo de SLA |
-| **P95 (Base SLA)** | `7.066,8 ms` | 95% das requisições respondem abaixo de 7.07s |
-| **P99** | `9.502,4 ms` | Pior 1% (imagens com reflexo severo / múltiplas caixas) |
-| **Máximo** | `9.735,0 ms` | Pico máximo registrado |
-
-#### Análise dos Resultados de Latência
-A distribuição apresenta **assimetria positiva acentuada (cauda longa à direita)**, visível no Boxplot e no Gráfico de Violino (`reports/benchmark_latencia.png`). Isso ocorre porque o pipeline executa etapas sequenciais (detector PP-OCR DBNet em DirectML + reconhecimento TrOCR/CRNN em CPU no ambiente local), fazendo com que fotos complexas ou com múltiplos textos levem significativamente mais tempo. Por esse motivo, a média (`2.42s`) mascara a experiência real dos piores casos, justificando o uso do **P95 (`7.07s`)** como referência de contrato (SLA). Para atender a um SLA mais restrito (como `< 400ms`), seria necessária quantização ONNX INT8, *batching* e execução integral do TrOCR em GPU.
+Os dados de imagem ficam em `data/FotosNeoenergia/` e não são versionados (`.gitignore`).
 
 ---
 
-### 2. Conjuntos de Dados: Referência vs. Produção
-Foram submetidas **100 imagens válidas** de cada conjunto ao endpoint `/predict`:
-- **Conjunto de Referência (100 amostras):** Fotos de campo da campanha de **Maio/2026** (`PSP_EXTRATLEITIMPL_210526` e `220526`), tiradas no início da quadra chuvosa em Pernambuco, com iluminação difusa e mais uniforme.
-- **Conjunto de Produção (100 amostras):** Fotos da campanha de **Julho/2026** (`PSP_EXTRATLEITIMPL_030726`), representando o ambiente real mais recente com variação climática (sol forte, reflexos especulares nos visores de policarbonato e sombras contrastadas).
+## 2. Latência (SLA)
+
+Arquivo: `reports/benchmark_latencia.json` (**n = 100 válidas**, 0 erros de medição, 0 de warm-up, 5 de warm-up descartadas). Execução com a máquina sob carga entre 9 e 13 em 8 núcleos.
+
+| Estatística | Valor |
+|---|---|
+| Mínimo | 634,3 ms |
+| P25 | 1.451,9 ms |
+| Mediana (P50) | 3.386,1 ms |
+| Média | 7.428,3 ms |
+| P75 | 12.461,6 ms |
+| P90 | 18.668,4 ms |
+| P95 | 20.736,0 ms |
+| P99 | 35.122,5 ms |
+| Máximo | 38.901,1 ms |
+
+A distribuição tem cauda longa à direita. O P95 (20,7 s) está cerca de 50 vezes acima de um alvo de 400 ms e 20 vezes acima de 1 s. As execuções anteriores (n = 50 e n = 150) deram P95 entre 8,6 s e 27,6 s, então a latência alta é recorrente. A causa não foi isolada: o servidor registra o mesmo tempo, então o gargalo está dentro do endpoint, não na rede. A carga da máquina pode inflar o número, mas isso não foi medido em condição ociosa. **Não use este número como SLA antes de isolar a causa.**
+
+Limitações:
+- Medição sequencial, um cliente: mede latência, não throughput.
+- Os erros de medição das execuções anteriores foram timeouts de 60 s do servidor (504), registrados no log do BentoML.
 
 ---
 
-### 3. Monitoramento de Drift — Kolmogorov-Smirnov (KS) e PSI
+## 3. Drift (entrada e saída)
 
-#### Variáveis Selecionadas
-- **Entrada (Contínuas $\rightarrow$ Teste KS):**
-  1. **Brilho Médio dos Pixels** (`0` a `255`): média aritmética da luminância em escala de cinza.
-  2. **Textura / Contraste (Desvio Padrão dos Pixels)**: dispersão dos tons de cinza na imagem.
-- **Saída:**
-  1. **Confiança OCR** (`0.0` a `1.0`, Contínua $\rightarrow$ **Teste KS**): score de certeza da extração numérica.
-  2. **Função Predita** (`leitura_normal`, `leitura_incerta`, `sem_leitura_detectada`, Categórica $\rightarrow$ **PSI**).
+Referência: fotos de 21/05 e 22/05/2026. Produção: fotos de 03/07/2026. n = 100 por grupo. Os diretórios são disjuntos, e o script confere por hash de conteúdo que nenhuma imagem aparece nos dois conjuntos.
 
-#### Resultados Obtidos
+### 3.1 Resultados salvos
 
-| Variável | Tipo | Métrica | Valor | Diagnóstico |
+Execução atual: 100 referências e 100 produções, 0 erros de inferência em ambos os conjuntos.
+
+| Variável | Teste | Valor | p-valor | Leitura correta |
 |---|---|---|---|---|
-| **Brilho Médio (Entrada)** | Contínua | KS | `0.120` ($p = 0.4695$) | ⚠️ **Drift significativo** ($> 0.10$) |
-| **Desvio Padrão / Contraste (Entrada)** | Contínua | KS | `0.110` ($p = 0.5830$) | ⚠️ **Drift significativo** ($> 0.10$) |
-| **Confiança OCR (Saída)** | Contínua | KS | `0.030` ($p = 1.0000$) | ✅ **Sem drift** |
-| **Função Predita (Saída)** | Categórica | PSI | `0.0020` | ✅ **População estável** ($< 0.10$) |
+| Brilho médio (entrada) | KS | 0,120 | 0,47 | Acima do limiar heurístico de 0,10, **não significativo** |
+| Desvio padrão de pixel (entrada) | KS | 0,110 | 0,58 | Idem, **não significativo** |
+| Confiança OCR (saída) | KS | 0,050 | 1,00 | Rotulado "drift leve" pelo limiar heurístico; p ≈ 1, sem evidência de mudança |
+| Função predita (saída) | PSI | 0,0041 | — | Estável (< 0,10) |
 
-**Decomposição do PSI por Categoria (`funcao`):**
-- `leitura_normal`: Referência `45.0%` $\rightarrow$ Produção `47.0%` ($\Delta\text{PSI} = +0.0009$)
-- `leitura_incerta`: Referência `38.0%` $\rightarrow$ Produção `36.0%` ($\Delta\text{PSI} = +0.0011$)
-- `sem_leitura_detectada`: Referência `17.0%` $\rightarrow$ Produção `17.0%` ($\Delta\text{PSI} = 0.0000$)
+Com n = 100 por grupo, o valor crítico do KS a α = 0,05 é ≈ 0,19. Os alertas de entrada são **heurísticos**: o KS passa de 0,10, mas o teste não rejeita a hipótese de mesma distribuição.
 
-#### Interpretação Consolidada
-Houve **Data Drift detectável na entrada** ($KS = 0.12$ no brilho e $0.11$ no contraste), explicado pela mudança climática entre Maio (dias nublados/chuvosos) e Julho (sol forte gerando reflexos nos visores). Contudo, **não houve Model Drift na saída**: tanto a confiança ($KS = 0.03$) quanto as decisões operacionais ($PSI = 0.002$) permaneceram estáveis, comprovando que os filtros e o pré-processamento do pipeline absorvem a variação óptica sem necessidade de retreinamento imediato.
+Decomposição do PSI (`funcao`): leitura_normal 50% → 52%; leitura_incerta 11% → 12%; sem_leitura_detectada 39% → 36%.
+
+### 3.2 Inconsistência a resolver
+
+Na execução anterior, o KS da confiança registrado (0,03) não batia com o recalculado a partir das amostras (0,14). Na execução atual, o registrado é 0,05 com p = 0,9997. Os valores variam entre execuções com os mesmos conjuntos de imagens, e a causa não foi isolada. A regeneração atual salva `dados_amostrais` no mesmo arquivo que as estatísticas, então é possível recalcular e conferir.
+
+Além disso, a confiança tem muitos zeros (16 em referência, 14 em produção), que representam "sem leitura". Esses zeros pesam no KS. Por isso a confiança precisa ser lida junto com a taxa de sem-leitura.
+
+O PSI não pode ser recalculado a partir do JSON salvo, porque as predições categóricas não foram gravadas. A versão atual do script grava `funcao_ref` e `funcao_prod`.
+
+### 3.3 O que estes testes não provam
+
+- **Drift na saída mede estabilidade, não acurácia.** Sem rótulos verdadeiros, o PSI estável não prova que as leituras estão certas. Um modelo pode ficar confiantemente errado.
+- **Causa não verificada.** O repositório não tem metadados de horário, clima ou câmera. Explicações como "sol forte em Julho" são hipóteses a testar, não conclusões.
+- **Treino não auditado.** Se os modelos de OCR foram ajustados com fotos de maio, a referência está contaminada e o baseline é otimista. Não há código de treino neste repo para confirmar a separação.
 
 ---
 
-## 🛠️ Manual Detalhado de Uso
+### 3.4 Escolha da referência
+
+A especificação da AV2 diz que, para um modelo treinado, a referência deve ser o conjunto de treino, e que, para um modelo pronto, deve ser um conjunto curado de entradas ideais.
+
+O modelo de reconhecimento do Leiturista (CRNN, `lab-02/ARQUITETURA.md`, seção 11) foi treinado com os lotes de maio, e a validação usou o lote `220526_0408`:
+
+- **Treino:** `200526_0352` e `210526_0335` (547 recortes).
+- **Validação:** `220526_0408` (264 recortes). Limiares e temperatura foram escolhidos só nesse conjunto.
+- **Teste:** `030726_0121` (280 recortes). É o lote de julho.
+
+Por isso, a referência usada aqui (maio) **é o conjunto de treino e validação**, o que segue a regra da spec para modelo treinado. Ao mesmo tempo, o conjunto de **produção** usado nesta análise (`030726_0121`) é o **teste held-out** do modelo. Ou seja, o "monitoramento de produção" reutiliza dados de avaliação, e não dados novos de campo. Qualquer conclusão do tipo "o modelo está estável em produção" é uma comparação treino × teste, não uma observação de produção real.
+
+Nota de vazamento: a partição por lote no `lab-02` tem interseção zero entre treino, validação e teste. Mesmo assim, o lote de teste foi usado como "produção" nesta análise, e isso precisa ser declarado ao avaliar a spec.
+
+---
+
+## 4. Manual de uso
 
 ### Pré-requisitos
-Instale as dependências em um ambiente virtual Python:
+
 ```bash
 python -m venv .venv
-# Windows:
-.venv\Scripts\activate
-# Linux/macOS:
-source .venv/bin/activate
-
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-### 1. Subir o Servidor BentoML (Opcional para rodar novas cargas)
-> **Nota:** Os resultados já executados estão salvos em `reports/` e podem ser visualizados diretamente no dashboard Streamlit sem precisar do servidor ativo. Para executar novos benchmarks/drifts ao vivo, inicie o servidor BentoML:
+### Servidor BentoML
+
 ```bash
-bentoml serve src.leiturista.service:LeituristaService --port 3000
+PYTHONPATH=src bentoml serve leiturista.service:LeituristaService --port 3000
 ```
 
-### 2. Executar o Dashboard Interativo em Streamlit (Entregável Extra)
-O dashboard consolida o **Relatório Executivo**, os gráficos interativos de **Latência (Boxplot canônico, Violino e CDF)**, os **Histogramas e Barras de Drift (KS e PSI)** e uma aba para **Disparo de Carga ao Vivo**:
+> Instale o pacote com os extras de inferência antes: `pip install -e ".[inference]"`. Os pesos do TrOCR precisam estar em `models/` (gitignored); sem eles o serviço sai com mensagem clara. Os scripts de benchmark e drift dependem do servidor.
+
+### Benchmark de latência
+
 ```bash
-streamlit run app/mlops_app.py --server.port 8503
+python scripts/benchmark_endpoint.py --n 100 --port 3000 --warm 5
 ```
-Acesse no navegador: `http://localhost:8503`
 
-### 3. Executar os Scripts via Linha de Comando (CLI)
+Gera `reports/benchmark_latencia.{json,png,html}`. `--n` deve ser ≥ 100 (exigência da AV2) e o script aborta se restarem menos de 100 requisições válidas.
 
-#### Benchmark de Latência (`scripts/benchmark_endpoint.py`)
-Envia `N` requisições ao endpoint `/predict` (após `--warm` requisições de aquecimento) e gera JSON, PNG e HTML interativo em `reports/`:
-```bash
-python scripts/benchmark_endpoint.py --n 150 --port 3000 --warm 5
-```
-Parâmetros disponíveis:
-- `--n`: quantidade de requisições medidas (padrão: `150`, mínimo recomendado: `100`);
-- `--warm`: requisições iniciais descartadas para aquecimento (padrão: `5`);
-- `--host` / `--port`: endereço do servidor BentoML (padrão: `127.0.0.1:3000`).
+### Monitoramento de drift
 
-#### Monitoramento de Drift (`scripts/drift_monitoring.py`)
-Coleta `N` imagens de referência e `N` de produção, envia ao endpoint `/predict`, calcula KS e PSI e salva gráficos e métricas em `reports/`:
 ```bash
 python scripts/drift_monitoring.py --n 100 --port 3000
 ```
-Parâmetros disponíveis:
-- `--n`: quantidade de amostras por conjunto (padrão: `100`);
-- `--host` / `--port`: endereço do servidor BentoML (padrão: `127.0.0.1:3000`).
+
+Gera `reports/drift_resultados.json` (com `dados_amostrais`), três PNGs e `drift_completo.html`. O script aborta se a taxa de erro de inferência passar de 5% em qualquer conjunto, para não publicar drift causado por falha do serviço. Erros ficam fora dos cálculos de KS e PSI de saída e são contados em `erros_referencia` e `erros_producao`.
+
+### Dashboard
+
+```bash
+streamlit run app/mlops_app.py --server.port 8503
+```
+
+Lê `reports/` e não precisa do servidor. A aba "Disparo de Carga ao Vivo" exige o servidor e sobrescreve `reports/benchmark_latencia.json`.
+
+---
+
+## 5. Pendências
+
+1. Investigar a latência alta (P95 de 27,6 s) e os 2 erros de medição antes de usar o benchmark como SLA.
+2. Verificar se a variação do KS da confiança entre execuções vem do próprio endpoint (não determinístico) ou de dados.
+3. Rotular uma amostra de produção para medir acurácia real, não só estabilidade.
+4. Documentar a separação de treino, validação e referência, e confirmar que a referência não foi usada para treinar os modelos.
+5. Fixar versões em `requirements.txt` (hoje são só limites inferiores).
+
+---
+
+## 6. Referências
+
+- Beyer, B., Jones, C., Petoff, J., & Murphy, N. R. (eds.) (2016). *Site Reliability Engineering: How Google Runs Production Systems*. O'Reilly. (SLOs e percentis de latência.)
+- Gama, J., Žliobaitė, I., Bifet, A., Pechenizkiy, M., & Bouchachia, A. (2014). A survey on concept drift adaptation. *ACM Computing Surveys*, 46(4), 44:1–44:37.
+- Hyndman, R. J., & Fan, Y. (1996). Sample quantiles in statistical packages. *The American Statistician*, 50(4), 361–365. (Definição de quantis usada pelo NumPy por padrão.)
+- Massey, F. J. (1951). The Kolmogorov-Smirnov test for goodness of fit. *Journal of the American Statistical Association*, 46(253), 68–78.
+- Siddiqi, N. (2006). *Credit Risk Scorecards: Developing and Implementing Intelligent Credit Scoring*. Wiley. (Uso do PSI para estabilidade de populações.)
+- Tukey, J. W. (1977). *Exploratory Data Analysis*. Addison-Wesley. (Boxplot.)
